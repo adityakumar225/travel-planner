@@ -12,6 +12,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
 
 import json
+import time
 import html
 import re
 import datetime as dt
@@ -26,7 +27,7 @@ from cities import CITIES, LABELS, OTHER, parse
 st.set_page_config(page_title="AI Travel Planner", page_icon="🌍", layout="wide")
 
 # ── Settings ─────────────────────────────────────────────────────────────────
-MODEL = "gemini-3.5-flash-lite"
+MODEL_CANDIDATES = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-3.5-flash"]
 SERPAPI_URL = "https://serpapi.com/search"
 CURRENCIES = ["INR", "EUR", "USD", "GBP", "AED", "SGD"]
 SYMBOL = {"INR": "₹", "EUR": "€", "USD": "$", "GBP": "£", "AED": "AED ", "SGD": "S$"}
@@ -123,6 +124,24 @@ def gemini_client(key):
 
 client = gemini_client(GEMINI_KEY)
 
+
+@st.cache_resource
+def pick_model(key, wanted):
+    """Use GEMINI_MODEL from secrets if set, else the first candidate this key can use."""
+    if wanted:
+        return wanted
+    try:
+        names = {m.name.split("/")[-1] for m in gemini_client(key).models.list()}
+        for m in MODEL_CANDIDATES:
+            if m in names:
+                return m
+    except Exception:
+        pass
+    return MODEL_CANDIDATES[0]
+
+
+MODEL = pick_model(GEMINI_KEY, secret("GEMINI_MODEL"))
+
 SYSTEM_PROMPT = """You are an expert personal travel agent who plans like a knowledgeable friend.
 
 You may receive LIVE PRICE DATA (real Google Flights / Google Hotels results fetched minutes ago).
@@ -145,9 +164,40 @@ Follow-ups: answer briefly and directly, same trip context.
 Tone: warm, expert, concise. Headings and bullets. Emojis sparingly."""
 
 
-def new_chat():
-    return client.chats.create(model=MODEL, config=types.GenerateContentConfig(
+def new_chat(model=None, history=None):
+    return client.chats.create(model=model or MODEL, history=history or [], config=types.GenerateContentConfig(
         system_instruction=SYSTEM_PROMPT, temperature=0.6))
+
+
+def busy(e):
+    t = str(e)
+    return any(k in t for k in ("503", "UNAVAILABLE", "overloaded", "high demand", "429", "RESOURCE_EXHAUSTED"))
+
+
+def ask(text):
+    """Send to Gemini. If the model is busy (503/429): wait and retry, then switch to a backup model
+    with the same conversation, so the user rarely sees an error."""
+    for wait in (0, 2, 5):
+        time.sleep(wait)
+        try:
+            reply = ss.chat.send_message(text).text
+            ss.turns += [("user", text), ("model", reply)]
+            return reply
+        except Exception as e:
+            if not busy(e):
+                raise
+    history = [types.Content(role=r, parts=[types.Part(text=t)]) for r, t in ss.turns]
+    for backup in [m for m in MODEL_CANDIDATES if m != MODEL]:
+        try:
+            ss.chat = new_chat(backup, history)
+            reply = ss.chat.send_message(text).text
+            ss.turns += [("user", text), ("model", reply)]
+            ss.model_used = backup
+            return reply
+        except Exception as e:
+            if not busy(e) and "NOT_FOUND" not in str(e) and "404" not in str(e):
+                raise
+    raise RuntimeError("Gemini is busy right now – please try again in a minute.")
 
 
 # ── 3. Session state ─────────────────────────────────────────────────────────
@@ -160,6 +210,8 @@ ss.setdefault("messages", [])
 ss.setdefault("chat", None)
 ss.setdefault("live", None)
 ss.setdefault("trip", None)
+ss.setdefault("turns", [])          # full conversation sent to Gemini (for switching to a backup model)
+ss.setdefault("model_used", None)
 
 
 def label_for(city):
@@ -205,7 +257,7 @@ with st.sidebar:
         if up is not None and st.button("Load"):
             ss.prefs = {**DEFAULT_PREFS, **json.load(up)}
             st.rerun()
-    st.caption(("🟢 Live prices on" if SERPAPI_KEY else "🟡 Live prices off – add SERPAPI_API_KEY") + f" · {MODEL}")
+    st.caption(("🟢 Live prices on" if SERPAPI_KEY else "🟡 Live prices off – add SERPAPI_API_KEY") + f" · {ss.get('model_used') or MODEL}")
 
 cur = SYMBOL.get(ss.prefs["currency"], "")
 
@@ -256,11 +308,22 @@ def hhmm(t):
 
 
 def get_flights(dep, arr, out_date, ret_date, p):
-    data = serpapi({"engine": "google_flights", "departure_id": dep, "arrival_id": arr,
-                    "outbound_date": out_date.isoformat(), "return_date": ret_date.isoformat(), "type": 1,
-                    "currency": p["currency"], "adults": p["travellers"],
-                    "travel_class": CLASSES.index(p["travel_class"]) + 1, "stops": STOPS.index(p["max_stops"]),
-                    "hl": "en"}, SERPAPI_KEY)
+    base = {"engine": "google_flights", "departure_id": dep, "arrival_id": arr,
+            "outbound_date": out_date.isoformat(), "return_date": ret_date.isoformat(), "type": 1,
+            "currency": p["currency"], "adults": p["travellers"], "hl": "en", "gl": "in"}
+    filters = {}
+    if p["travel_class"] != "Economy":
+        filters["travel_class"] = CLASSES.index(p["travel_class"]) + 1
+    if p["max_stops"] != "Any":
+        filters["stops"] = STOPS.index(p["max_stops"])
+    # Google Flights sometimes returns nothing on the first try – retry once with deep search
+    # (slower but mirrors the browser). Costs one extra search only when the first one is empty.
+    try:
+        data = serpapi({**base, **filters}, SERPAPI_KEY)
+    except RuntimeError as e:
+        if "hasn't returned any results" not in str(e):
+            raise
+        data = serpapi({**base, **filters, "deep_search": "true"}, SERPAPI_KEY)
     best = data.get("best_flights") or []
     out = []
     for i, opt in enumerate(best + (data.get("other_flights") or [])):
@@ -385,10 +448,10 @@ if go:
                   f"TRAVELLER PREFERENCES: {prefs_text(p)}\nFetched: {dt.datetime.now():%d %b %Y %H:%M}\n\n"
                   + ("\n\n".join(live_txt) if live_txt else "NO LIVE PRICE DATA – give estimates marked ≈."))
         ss.chat = new_chat()
-        ss.messages = []
+        ss.messages, ss.turns, ss.model_used = [], [], None
         with st.spinner("🌍 Your travel agent is planning…"):
             try:
-                reply = ss.chat.send_message(prompt).text
+                reply = ask(prompt)
             except Exception as e:
                 reply = f"⚠️ Gemini error: {e}"
         ss.messages.append({"role": "assistant", "content": reply})
@@ -471,7 +534,7 @@ if ss.chat is not None:
         ss.messages.append({"role": "user", "content": q})
         with st.spinner("Thinking…"):
             try:
-                a = ss.chat.send_message(q).text
+                a = ask(q)
             except Exception as e:
                 a = f"⚠️ Gemini error: {e}"
         ss.messages.append({"role": "assistant", "content": a})
