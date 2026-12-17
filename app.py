@@ -26,7 +26,7 @@ from cities import CITIES, LABELS, OTHER, parse
 st.set_page_config(page_title="AI Travel Planner", page_icon="🌍", layout="wide")
 
 # ── Settings ─────────────────────────────────────────────────────────────────
-MODEL = "gemini-flash-lite-latest"
+MODEL = "gemini-3.5-flash-lite"
 SERPAPI_URL = "https://serpapi.com/search"
 CURRENCIES = ["INR", "EUR", "USD", "GBP", "AED", "SGD"]
 SYMBOL = {"INR": "₹", "EUR": "€", "USD": "$", "GBP": "£", "AED": "AED ", "SGD": "S$"}
